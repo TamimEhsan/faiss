@@ -186,6 +186,31 @@ void RaBitQuantizer::compute_codes_core(
     }
 }
 
+namespace {
+
+/// Unpacks a multi-bit code into its centered levels u - (2^nb_bits - 1) / 2,
+/// where u has the sign bit above the ex_bits extra bits.
+void unpack_centered_levels(
+        const uint8_t* sign_bits,
+        const uint8_t* ex_code,
+        size_t d,
+        size_t ex_bits,
+        float* levels) {
+    const uint32_t mask = (1u << ex_bits) - 1;
+    const float cb = -(static_cast<float>(1 << ex_bits) - 0.5f);
+    for (size_t j = 0; j < d; j++) {
+        const uint32_t sign = (sign_bits[j / 8] >> (j % 8)) & 1;
+        const size_t bit_pos = j * ex_bits;
+        // The factors stored after ex_code make 2 bytes readable at the end.
+        uint16_t raw;
+        memcpy(&raw, ex_code + bit_pos / 8, sizeof(raw));
+        const uint32_t ex = (raw >> (bit_pos % 8)) & mask;
+        levels[j] = static_cast<float>((sign << ex_bits) | ex) + cb;
+    }
+}
+
+} // namespace
+
 void RaBitQuantizer::decode(const uint8_t* codes, float* x, size_t n) const {
     decode_core(codes, x, n, centroid);
 }
@@ -210,14 +235,26 @@ void RaBitQuantizer::decode_core(
         // split the code into parts
         const uint8_t* binary_data = code;
 
-        // Cast to appropriate type based on nb_bits
-        // For 1-bit: use SignBitFactors (8 bytes)
-        // For multi-bit: use SignBitFactorsWithError (12 bytes, but only first
-        // 8 bytes used for decode)
-        const SignBitFactors* fac = (ex_bits == 0)
-                ? reinterpret_cast<const SignBitFactors*>(code + (d + 7) / 8)
-                : reinterpret_cast<const SignBitFactorsWithError*>(
-                          code + (d + 7) / 8);
+        if (ex_bits > 0) {
+            const uint8_t* ex_code =
+                    code + (d + 7) / 8 + sizeof(SignBitFactorsWithError);
+            const auto* ex_fac = reinterpret_cast<const ExtraBitsFactors*>(
+                    ex_code + (d * ex_bits + 7) / 8);
+            float* xi = x + i * d;
+            unpack_centered_levels(binary_data, ex_code, d, ex_bits, xi);
+            // ||r|| / <levels, r / ||r||>, as in the 1-bit case below
+            const float scale = metric_type == MetricType::METRIC_L2
+                    ? -0.5f * ex_fac->f_rescale_ex
+                    : ex_fac->f_rescale_ex;
+            for (size_t j = 0; j < d; j++) {
+                xi[j] = xi[j] * scale +
+                        ((centroid_in == nullptr) ? 0 : centroid_in[j]);
+            }
+            continue;
+        }
+
+        const auto* fac =
+                reinterpret_cast<const SignBitFactors*>(code + (d + 7) / 8);
 
         // this is the baseline code
         //
@@ -275,8 +312,64 @@ float symmetric_dis_1bit(const RaBitQDistanceComputer& dc, idx_t i, idx_t j) {
     return std::max(0.0f, distance);
 }
 
+// ||r_i||^2 + ||r_j||^2 - 2 ||r_i|| ||r_j|| s, where s estimates the cosine of
+// the residuals from all bits of both codes (SymRaBitQ, Eq. 2 of
+// https://arxiv.org/abs/2608.30607):
+//     s = <y_i, y_j> / (<y_i, r_i / ||r_i||> <y_j, r_j / ||r_j||>)
+// with y the centered levels.
+template <SIMDLevel SL>
+float symmetric_dis_multibit(RaBitQDistanceComputer& dc, idx_t i, idx_t j) {
+    FAISS_THROW_IF_NOT_MSG(
+            dc.metric_type == MetricType::METRIC_L2,
+            "RaBitQ symmetric distance supports only L2");
+    FAISS_ASSERT(i >= 0 && j >= 0);
+    FAISS_ASSERT(dc.codes != nullptr);
+
+    const size_t ex_bits = dc.nb_bits - 1;
+    const size_t ex_offset = (dc.d + 7) / 8 + sizeof(SignBitFactorsWithError);
+    const size_t factors_offset = ex_offset + (dc.d * ex_bits + 7) / 8;
+    const uint8_t* code_i = dc.codes + static_cast<size_t>(i) * dc.code_size;
+    const uint8_t* code_j = dc.codes + static_cast<size_t>(j) * dc.code_size;
+    const auto* factors_i =
+            reinterpret_cast<const ExtraBitsFactors*>(code_i + factors_offset);
+    const auto* factors_j =
+            reinterpret_cast<const ExtraBitsFactors*>(code_j + factors_offset);
+
+    // Graph pruning compares many i with the same j.
+    if (dc.unpacked_code != code_j) {
+        dc.unpacked_levels.resize(dc.d);
+        unpack_centered_levels(
+                code_j,
+                code_j + ex_offset,
+                dc.d,
+                ex_bits,
+                dc.unpacked_levels.data());
+        dc.unpacked_code = code_j;
+    }
+    const float cb = -(static_cast<float>(1 << ex_bits) - 0.5f);
+    const float ip = rabitq::multibit::compute_inner_product<SL>(
+            code_i,
+            code_i + ex_offset,
+            dc.unpacked_levels.data(),
+            dc.d,
+            ex_bits,
+            cb);
+    // For L2, f_add_ex = ||r||^2 and
+    // f_rescale_ex = -2 ||r|| / <y, r / ||r||>, or 0 if r = 0.
+    const float cross_term =
+            0.5f * factors_i->f_rescale_ex * factors_j->f_rescale_ex * ip;
+    return std::max(
+            0.0f, factors_i->f_add_ex + factors_j->f_add_ex - cross_term);
+}
+
+template <SIMDLevel SL>
+float symmetric_dis_impl(RaBitQDistanceComputer& dc, idx_t i, idx_t j) {
+    return dc.nb_bits == 1 ? symmetric_dis_1bit<SL>(dc, i, j)
+                           : symmetric_dis_multibit<SL>(dc, i, j);
+}
+
 float RaBitQDistanceComputer::symmetric_dis(idx_t i, idx_t j) {
-    return symmetric_dis_1bit<SIMDLevel::NONE>(*this, i, j);
+    return symmetric_dis_impl<SIMDLevel::NONE>(*this, i, j);
 }
 
 namespace {
@@ -296,7 +389,7 @@ struct RaBitQDistanceComputerNotQ final : RaBitQDistanceComputer {
     RaBitQDistanceComputerNotQ() = default;
 
     float symmetric_dis(idx_t i, idx_t j) final {
-        return symmetric_dis_1bit<SL>(*this, i, j);
+        return symmetric_dis_impl<SL>(*this, i, j);
     }
 
     // Compute distance using only 1-bit codes (fast)
@@ -499,7 +592,7 @@ struct RaBitQDistanceComputerQ final : RaBitQDistanceComputer {
     RaBitQDistanceComputerQ() = default;
 
     float symmetric_dis(idx_t i, idx_t j) final {
-        return symmetric_dis_1bit<SL>(*this, i, j);
+        return symmetric_dis_impl<SL>(*this, i, j);
     }
 
     // Compute distance using only 1-bit codes (fast)

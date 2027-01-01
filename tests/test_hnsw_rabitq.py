@@ -54,37 +54,50 @@ class TestHNSWRaBitQ(unittest.TestCase):
         self.assertTrue(np.all(I >= 0))
         self.assertTrue(np.all(np.isfinite(D)))
 
-    def test_symmetric_distance_uses_sign_plane(self):
+    def test_symmetric_distance(self):
         d = 35  # Exercise padding bits in the final code byte.
         rs = np.random.RandomState(456)
         xt = np.full((80, d), 2.0, dtype="float32")
-        residuals = rs.randn(3, d).astype("float32") * 1e10
-        residuals[2] = 0
+        residuals = rs.randn(4, d).astype("float32") * 1e10
+        residuals[3] = 0
         xb = (residuals + 2.0).astype("float32")
         residuals = xb - 2.0
 
         norms = np.sum(residuals * residuals, axis=1)
         alphas = np.sum(np.abs(residuals), axis=1) / d
         signs = np.where(residuals > 0, 1.0, -1.0)
-        pairs = ((0, 1), (0, 2))
-        expected = [
+        # (2, 1) reuses the unpacked code of (0, 1), (0, 2) replaces it
+        pairs = ((0, 1), (2, 1), (0, 2), (1, 0), (0, 3), (3, 1))
+        expected_1bit = [
             norms[i]
             + norms[j]
             - 2 * (alphas[i] * alphas[j] * np.dot(signs[i], signs[j]))
             for i, j in pairs
         ]
 
-        distances = []
         for nb_bits in (1, 4):
             storage = faiss.IndexRaBitQ(d, faiss.METRIC_L2, nb_bits)
             storage.train(xt)
             storage.add(xb)
             dc = storage.get_FlatCodesDistanceComputer()
-            distances.append([dc.symmetric_dis(i, j) for i, j in pairs])
-
-        for row in distances:
-            np.testing.assert_allclose(row, expected, rtol=2e-5, atol=2e-5)
-        np.testing.assert_array_equal(distances[0], distances[1])
+            distances = [dc.symmetric_dis(i, j) for i, j in pairs]
+            if nb_bits == 1:
+                expected = expected_1bit
+            else:
+                # The estimator is the inner product of the decoded residuals
+                decoded = storage.reconstruct_n(0, 4) - 2.0
+                errors = np.sum((decoded - residuals) ** 2, axis=1)
+                self.assertTrue(np.all(errors <= 0.05 * norms))
+                np.testing.assert_allclose(
+                    np.sum(decoded * residuals, axis=1), norms, rtol=2e-5
+                )
+                expected = [
+                    norms[i] + norms[j] - 2 * np.dot(decoded[i], decoded[j])
+                    for i, j in pairs
+                ]
+            np.testing.assert_allclose(
+                distances, expected, rtol=2e-5, atol=2e-5
+            )
 
     def test_clone_and_io_remain_mutable(self):
         index, xb, xq = self.make_index(nb_bits=3)

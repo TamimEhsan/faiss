@@ -154,6 +154,12 @@ struct RaBitQDistanceComputer : FlatCodesDistanceComputer {
     /// Per-distance-computer counters, aggregated by the owning index.
     RaBitQStats stats;
 
+    /// Internal cache of symmetric_dis: address of the last multi-bit code it
+    /// unpacked, and that code's centered levels. The codes must not change
+    /// during the lifetime of this object.
+    const uint8_t* unpacked_code = nullptr;
+    std::vector<float> unpacked_levels;
+
     float symmetric_dis(idx_t i, idx_t j) override;
 
     // Compute 1-bit distance estimate (fast)
